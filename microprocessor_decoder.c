@@ -19,8 +19,11 @@
 #define UART_BDL_VAL    68
 
 #define PI 3.14159265f
-#define SAMPLING_RATE   4000
+/* 8 kHz puts Nyquist at 4 kHz: the highest hopped tone is 1200 + 233*10 = 3530 Hz.
+   (At 4 kHz, every tone above 2 kHz aliased onto a different bin.) */
+#define SAMPLING_RATE   8000
 #define GOERTZEL_THRESHOLD  16000.0f
+#define MIC_DC_OFFSET   39000
 #define MAX_MSG_LEN     4
 
 const int fib_seq[] = {1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233};
@@ -29,11 +32,14 @@ const int fib_seq[] = {1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233};
 #define BIT_TONE_MS   100
 #define BIT_GAP_MS    50
 #define BIT_SLOT_MS   150
-#define BIT_SAMPLES   390
-#define BIT_PRE_MS    25
+#define CHAR_GAP_MS   200   /* extra silence the encoder leaves after every character */
+#define SYNC_GAP_MS   500   /* silence between the sync tone and the first bit */
+#define SYNC_SAMPLES  200   /* 25 ms windows while looking for the sync tone */
+#define BIT_PRE_MS    15    /* listen to the middle of the 100 ms tone: [15 ms, 85 ms] */
+#define BIT_SAMPLES   560   /* 70 ms at 8 kHz */
 #define GOERTZEL_MS   ((BIT_SAMPLES * 1000) / SAMPLING_RATE)
 #define BIT_RATIO     1.4f
-#define BIT_MIN_MAG   1000.0f
+#define BIT_MIN_MAG   1400.0f /* was 1000 for 390 samples; magnitude scales with N */
 
 volatile char secret_message[MAX_MSG_LEN + 1]; 
 volatile char rx_buffer[32];
@@ -42,8 +48,27 @@ volatile int password_received = 0;
 
 int tsi_baseline = 0;
 
+/* Short, uncalibrated busy wait. Only used where a minimum delay is enough
+   (LCD strobes, ultrasonic trigger) and by Measure_Distance, whose 0.055
+   factor was calibrated against this loop. */
 void delay_us(uint32_t us) { for (volatile uint32_t i = 0; i < us * 4; i++); }
-void delay_ms(uint32_t ms) { for (uint32_t i = 0; i < ms; i++) delay_us(1000); }
+
+/* Everything whose timing matters (tones, sampling, bit slots) runs on
+   SysTick, polled, so it is derived from the real core clock. */
+static void SysTick_Start(uint32_t ticks) {
+    SysTick->CTRL = 0;
+    SysTick->LOAD = ticks - 1;
+    SysTick->VAL  = 0;
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
+}
+static void SysTick_WaitTick(void) { while (!(SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk)); }
+static void SysTick_Stop(void) { SysTick->CTRL = 0; }
+
+void delay_ms(uint32_t ms) {
+    SysTick_Start(SystemCoreClock / 1000);
+    while (ms--) SysTick_WaitTick();
+    SysTick_Stop();
+}
 
 
 void IntToString(int n, char *buffer) {
@@ -123,12 +148,16 @@ int ADC_Read(void) {
 
 void Play_Tone(int freq_hz, int duration_ms) {
     if (freq_hz < 50) freq_hz = 50;
-    uint32_t period_us = 1000000 / freq_hz;
-    uint32_t cycles = (duration_ms * 1000) / period_us;
-    for (uint32_t i = 0; i < cycles; i++) {
-        PTB->PSOR = (1 << BUZZER_PIN); delay_us(period_us/2);
-        PTB->PCOR = (1 << BUZZER_PIN); delay_us(period_us/2);
+    /* One SysTick period per half cycle: the tone lands on the exact frequency
+       the decoder listens for, whatever the core clock is. */
+    uint32_t half_periods = (uint32_t)(2 * freq_hz) * duration_ms / 1000;
+    SysTick_Start(SystemCoreClock / (2 * freq_hz));
+    for (uint32_t i = 0; i < half_periods; i++) {
+        SysTick_WaitTick();
+        PTB->PTOR = (1 << BUZZER_PIN);
     }
+    SysTick_Stop();
+    PTB->PCOR = (1 << BUZZER_PIN);
 }
 
 void TSI_Init(void) {
@@ -151,20 +180,31 @@ float Measure_Distance(void) {
     return (float)duration * 0.055f;
 }
 
-float Goertzel_Magnitude(int target_freq, int num_samples) {
-    float k = (int)(0.5f + ((float)num_samples * target_freq) / SAMPLING_RATE);
-    float omega = (2.0f * PI * k) / num_samples;
-    float coeff = 2.0f * cosf(omega);
-    float Q0 = 0, Q1 = 0, Q2 = 0;
+/* Goertzel on two frequencies over the SAME samples, taken at exactly
+   SAMPLING_RATE by SysTick. Uses the exact frequency (no rounding to an
+   integer bin). Pass f_b = 0 to listen to one frequency only. */
+void Goertzel_Pair(int f_a, int f_b, int num_samples, float *mag_a, float *mag_b) {
+    float ca = 2.0f * cosf(2.0f * PI * f_a / SAMPLING_RATE);
+    float cb = 2.0f * cosf(2.0f * PI * f_b / SAMPLING_RATE);
+    float a1 = 0, a2 = 0, b1 = 0, b2 = 0;
+
+    SysTick_Start(SystemCoreClock / SAMPLING_RATE);
     for (int i = 0; i < num_samples; i++) {
-        int s = ADC_Read();
-        if (s < 0) return 0.0f;
-        s -= 39000;
-        Q0 = coeff * Q1 - Q2 + (float)s;
-        Q2 = Q1; Q1 = Q0;
-        delay_us(125);
+        SysTick_WaitTick();
+        float x = (float)(ADC_Read() - MIC_DC_OFFSET);
+        float a0 = ca * a1 - a2 + x; a2 = a1; a1 = a0;
+        if (f_b) { float b0 = cb * b1 - b2 + x; b2 = b1; b1 = b0; }
     }
-    return sqrtf(Q1*Q1 + Q2*Q2 - Q1*Q2*coeff);
+    SysTick_Stop();
+
+    *mag_a = sqrtf(a1*a1 + a2*a2 - a1*a2*ca);
+    if (mag_b) *mag_b = f_b ? sqrtf(b1*b1 + b2*b2 - b1*b2*cb) : 0.0f;
+}
+
+float Goertzel_Magnitude(int target_freq, int num_samples) {
+    float m;
+    Goertzel_Pair(target_freq, 0, num_samples, &m, 0);
+    return m;
 }
 
 int Execute_Security_Game(void) {
@@ -180,7 +220,7 @@ int Execute_Security_Game(void) {
     while(1) {
         if (password_received) {
             password_received = 0;
-            if (strncmp((char*)rx_buffer, PASSWORD, 4) == 0) {
+            if (strcmp((char*)rx_buffer, PASSWORD) == 0) {   /* "12345" no longer passes */
                 LCD_Clear(); LCD_Print("IDENTITY: OK");
                 delay_ms(1000);
                 break;
@@ -260,7 +300,7 @@ void Mode_Decode(void) {
     int sync_high_count = 0;
     
     while(1) {
-        if (Goertzel_Magnitude(1000, 200) > GOERTZEL_THRESHOLD) {
+        if (Goertzel_Magnitude(1000, SYNC_SAMPLES) > GOERTZEL_THRESHOLD) {
             sync_high_count++;
             if(sync_high_count > 5) { 
                  LCD_Clear(); LCD_Print("SIGNAL LOCK!");
@@ -270,10 +310,12 @@ void Mode_Decode(void) {
     }
 
     // Wait for Falling Edge
-    while(Goertzel_Magnitude(1000, 200) > (GOERTZEL_THRESHOLD / 1.75));
+    while(Goertzel_Magnitude(1000, SYNC_SAMPLES) > (GOERTZEL_THRESHOLD / 1.75));
 
+    /* The low window ends about one window after the tone stopped, so wait out
+       the rest of the 500 ms gap; the LCD write below takes ~1 ms. */
     LCD_SetCursor(1,0); LCD_Print("RECEIVING...    ");
-    delay_ms(500); 
+    delay_ms(SYNC_GAP_MS - (SYNC_SAMPLES * 1000 / SAMPLING_RATE));
 
     int fib_idx = 0;
     int char_idx = 0;
@@ -283,10 +325,13 @@ void Mode_Decode(void) {
         for (int b = 7; b >= 0; b--) {
             if (BIT_PRE_MS > 0) delay_ms(BIT_PRE_MS);
 
+            /* Both candidate tones are measured on one 70 ms window inside the
+               100 ms tone. Measuring them one after the other used to take
+               ~220 ms, so m1 was read from the gap and the next bit. */
             int f0 = 400  + fib_seq[fib_idx] * 10;
             int f1 = 1200 + fib_seq[fib_idx] * 10;
-            float m0 = Goertzel_Magnitude(f0, BIT_SAMPLES);
-            float m1 = Goertzel_Magnitude(f1, BIT_SAMPLES);
+            float m0, m1;
+            Goertzel_Pair(f0, f1, BIT_SAMPLES, &m0, &m1);
 
             if (m1 > BIT_MIN_MAG && m1 > (m0 * BIT_RATIO)) {
                 current_char |= (1 << b);
@@ -301,6 +346,8 @@ void Mode_Decode(void) {
         if (current_char == 0) break; 
         temp_msg[char_idx++] = current_char;
         temp_msg[char_idx] = '\0';
+
+        delay_ms(CHAR_GAP_MS);   /* the encoder pauses after every character */
     }
 
     LCD_Clear();
@@ -345,12 +392,14 @@ void Mode_Encode(void) {
     LCD_Print("MSG READY.");
     LCD_SetCursor(1,0); 
     LCD_Print("TOUCH TO SEND>");
+    while ((TSI_Read() - tsi_baseline) <= TSI_THRESHOLD) delay_ms(20);
+    while ((TSI_Read() - tsi_baseline) >  TSI_THRESHOLD) delay_ms(20);
     LCD_Clear(); LCD_Print("TRANSMITTING...");
    
     LCD_SetCursor(1,0); LCD_Print("Tx: 1000 Hz (S)");
     Play_Tone(1000, 2000); 
     LCD_SetCursor(1,0); LCD_Print("Tx: WAIT...    ");
-    delay_ms(500); 
+    delay_ms(SYNC_GAP_MS); 
 
     int fib_idx = 0;
     int len = strlen((char*)secret_message);
@@ -372,7 +421,7 @@ void Mode_Encode(void) {
              
              fib_idx = (fib_idx + 1) % FIB_LEN;
         }
-        delay_ms(200);
+        delay_ms(CHAR_GAP_MS);
     }
     
     LCD_Clear(); LCD_Print("SENT.");
@@ -381,6 +430,7 @@ void Mode_Encode(void) {
 
 int main(void) {
     SIM->COPC = 0; 
+    SystemCoreClockUpdate();   /* SysTick timing is derived from this */
     SIM->SCGC5 |= SIM_SCGC5_PORTB_MASK | SIM_SCGC5_PORTC_MASK;
 
     PORTB->PCR[BUZZER_PIN] = PORT_PCR_MUX(1); PTB->PDDR |= (1 << BUZZER_PIN);
